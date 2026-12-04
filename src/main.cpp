@@ -10,6 +10,7 @@
 #include "runs_window.h"
 #include "ui.h"
 #include "util.h"
+#include "background_tasks.h"
 
 #include <curl/curl.h>
 
@@ -85,6 +86,7 @@ public:
     Poller &poller() override { return poller_; }
     void post(std::function<void()> fn) override;
     void async(std::function<void()> fn) override;
+    void finishTasks() { tasks_.finish(); }
     void openRun(const Run &run) override;
     void openFirstLog(const Run &run) override;
     void openLog(const std::string &repo, int64_t jobId, const std::string &title, const std::string &jump) override;
@@ -102,6 +104,7 @@ private:
     PullsWindow *pulls_;
     IssuesWindow *issues_;
     DeploymentsWindow *deployments_;
+    BackgroundTasks tasks_;
     std::mutex qm_;
     std::deque<std::function<void()>> queue_;
     uint64_t seenVersion_ = 0;
@@ -208,7 +211,19 @@ void GhApp::post(std::function<void()> fn)
 
 void GhApp::async(std::function<void()> fn)
 {
-    std::thread(std::move(fn)).detach();
+    auto reportError = [this](const std::string &details) {
+        post([details] {
+            msgBox(std::string(L("Background operation failed: ", "Ошибка фоновой операции: ")) +
+                       details, mfError | mfOKButton);
+        });
+    };
+    auto task = [fn = std::move(fn), reportError] {
+        try { fn(); }
+        catch (const std::exception &e) { reportError(e.what()); }
+        catch (...) { reportError(L("Unknown error", "Неизвестная ошибка")); }
+    };
+    try { tasks_.start(std::move(task)); }
+    catch (const std::exception &e) { reportError(e.what()); }
 }
 
 void GhApp::idle()
@@ -590,8 +605,12 @@ int main(int argc, char **argv)
     if (!token.empty())
         poller.start();
     app->run();
+    // Сначала прервать сеть и дождаться всех пользователей приложения.
+    gh.shutdown();
+    poller.stop();
+    app->finishTasks();
     TObject::destroy(app);
-
-    // Фоновые потоки могут ждать ответа сети: не ждать их завершения
-    std::_Exit(0);
+    gApp = nullptr;
+    curl_global_cleanup();
+    return 0;
 }

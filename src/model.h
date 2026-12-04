@@ -1,5 +1,7 @@
 #pragma once
 
+#include <tuple>
+
 #include <cstdint>
 #include <ctime>
 #include <string>
@@ -40,6 +42,12 @@ struct PullRequest
     bool draft = false;
     time_t createdAt = 0;
     time_t updatedAt = 0;
+
+    bool operator==(const PullRequest &other) const
+    {
+        return std::tie(id, number, repo, title, author, headRef, baseRef, headSha, url, draft, createdAt, updatedAt) ==
+               std::tie(other.id, other.number, other.repo, other.title, other.author, other.headRef, other.baseRef, other.headSha, other.url, other.draft, other.createdAt, other.updatedAt);
+    }
 };
 
 struct Issue
@@ -55,6 +63,12 @@ struct Issue
     bool foreign = false;  // в чужом репозитории (создан пользователем)
     time_t createdAt = 0;
     time_t updatedAt = 0;
+
+    bool operator==(const Issue &other) const
+    {
+        return std::tie(id, number, repo, title, author, url, labels, comments, foreign, createdAt, updatedAt) ==
+               std::tie(other.id, other.number, other.repo, other.title, other.author, other.url, other.labels, other.comments, other.foreign, other.createdAt, other.updatedAt);
+    }
 };
 
 // Описание и комментарии issue или PR

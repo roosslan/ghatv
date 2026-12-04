@@ -6,7 +6,7 @@
 #include <cstdio>
 #include <cstdlib>
 
-Lang gLang = Lang::En;
+std::atomic<Lang> gLang{Lang::En};
 
 std::string trPair(const std::string &s)
 {
