@@ -1,10 +1,11 @@
 #pragma once
 
+#include <atomic>
 #include <string>
 
 // Язык интерфейса; по умолчанию английский
 enum class Lang { En, Ru };
-extern Lang gLang;
+extern std::atomic<Lang> gLang;
 
 // Строка для текущего языка
 inline const char *L(const char *en, const char *ru)

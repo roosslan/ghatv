@@ -175,6 +175,16 @@ void Poller::loadRepos()
                 it = gone(it->first) ? issues_.erase(it) : std::next(it);
             for (auto it = deployments_.begin(); it != deployments_.end();)
                 it = gone(it->first) ? deployments_.erase(it) : std::next(it);
+            for (auto it = lastPoll_.begin(); it != lastPoll_.end();)
+                it = gone(it->first) ? lastPoll_.erase(it) : std::next(it);
+            for (auto it = lastPullPoll_.begin(); it != lastPullPoll_.end();)
+                it = gone(it->first) ? lastPullPoll_.erase(it) : std::next(it);
+            for (auto it = errors_.begin(); it != errors_.end();)
+            {
+                auto space = it->first.find(' ');
+                it = it->first != "#search" && gone(it->first.substr(0, space))
+                    ? errors_.erase(it) : std::next(it);
+            }
         }
     }
     bump();
@@ -192,7 +202,7 @@ void Poller::pollRepo(const std::string &repo, bool force)
         lastPoll_[repo] = time(nullptr);
         if (ok)
         {
-            notify = errors_.erase(repo) > 0;
+            notify = errors_.erase(repo + " Actions") > 0;
             if (changed)
             {
                 auto &cur = runs_[repo];
@@ -203,7 +213,7 @@ void Poller::pollRepo(const std::string &repo, bool force)
         }
         else
         {
-            errors_[repo] = err;
+            errors_[repo + " Actions"] = err;
             notify = true;
         }
     }
@@ -225,16 +235,20 @@ void Poller::pollRepo(const std::string &repo, bool force)
         std::string ierr;
         bool iok = gh_.listIssues(repo, list, chg, ierr);
         std::lock_guard<std::mutex> lock(m_);
+        if (iok)
+            notify = errors_.erase(repo + " issues") > 0 || notify;
         if (iok && chg)
         {
             auto &cur = issues_[repo];
-            if (!(cur.empty() && list.empty()))
+            if (cur != list)
+            {
+                cur = std::move(list);
                 notify = true;
-            cur = std::move(list);
+            }
         }
         else if (!iok)
         {
-            errors_[repo] = "issues: " + ierr;
+            errors_[repo + " issues"] = ierr;
             notify = true;
         }
     }
@@ -249,6 +263,20 @@ void Poller::pollRepo(const std::string &repo, bool force)
             std::lock_guard<std::mutex> lock(m_);
             list = deployments_[repo];
         }
+        if (dok && chg)
+        {
+            // Preserve the last known status if only the deployment list changed.
+            std::lock_guard<std::mutex> lock(m_);
+            auto &previous = deployments_[repo];
+            for (auto &d : list)
+                for (auto &old : previous)
+                    if (old.id == d.id)
+                    {
+                        d.last = old.last;
+                        break;
+                    }
+        }
+        std::string statusError;
         // Последний статус каждого развёртывания; запросы с ETag, неизменившиеся не расходуют лимит
         bool statusChanged = false;
         if (dok)
@@ -263,8 +291,19 @@ void Poller::pollRepo(const std::string &repo, bool force)
                         statusChanged = true;
                     d.last = last;
                 }
+                else if (statusError.empty())
+                    statusError = "#" + std::to_string(d.id) + ": " + serr;
             }
         std::lock_guard<std::mutex> lock(m_);
+        if (dok)
+            notify = errors_.erase(repo + " deployments") > 0 || notify;
+        if (dok && statusError.empty())
+            notify = errors_.erase(repo + " deployment statuses") > 0 || notify;
+        else if (!statusError.empty())
+        {
+            errors_[repo + " deployment statuses"] = statusError;
+            notify = true;
+        }
         if (dok && (chg || statusChanged))
         {
             auto &cur = deployments_[repo];
@@ -274,7 +313,7 @@ void Poller::pollRepo(const std::string &repo, bool force)
         }
         else if (!dok)
         {
-            errors_[repo] = "deployments: " + derr;
+            errors_[repo + " deployments"] = derr;
             notify = true;
         }
     }
@@ -285,16 +324,20 @@ void Poller::pollRepo(const std::string &repo, bool force)
         std::string prErr;
         bool prOk = gh_.listPulls(repo, prs, prChanged, prErr);
         std::lock_guard<std::mutex> lock(m_);
+        if (prOk)
+            notify = errors_.erase(repo + " PR") > 0 || notify;
         if (prOk && prChanged)
         {
             auto &cur = pulls_[repo];
-            if (!(cur.empty() && prs.empty()))
+            if (cur != prs)
+            {
+                cur = std::move(prs);
                 notify = true;
-            cur = std::move(prs);
+            }
         }
         else if (!prOk)
         {
-            errors_[repo] = "PR: " + prErr;
+            errors_[repo + " PR"] = prErr;
             notify = true;
         }
     }
@@ -323,11 +366,12 @@ void Poller::pollForeignIssues()
         if (ok)
         {
             errors_.erase("#search");
-            if (!changed)
-                return;
-            for (auto &i : list)
-                i.foreign = true;
-            foreignIssues_ = std::move(list);
+            if (changed)
+            {
+                for (auto &i : list)
+                    i.foreign = true;
+                foreignIssues_ = std::move(list);
+            }
         }
         else
             errors_["#search"] = err;

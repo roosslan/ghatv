@@ -130,3 +130,17 @@ In the deployments window: Enter — status history, `o` — deployment log (usu
 The CI status in the PR list is taken from the latest `GHATV_RUNS_PER_REPO` runs of the repository: a PR that has not been updated for a long time may show "no CI".
 
 In the log window: `/` search, `n`/`N` next/previous match, `e`/`E` next/previous error, `g`/`G` top/bottom.
+
+## Reliability and tests
+
+Open PR and issue lists follow all API pages. GitHub issue search is limited to 1000 results per query. An incomplete search or a query exceeding that limit reports an error and preserves previously loaded data.
+
+Actions, PRs, issues, deployments, and deployment status errors are tracked separately. Failed status requests preserve the last known deployment status. The ETag cache retains at most 512 responses and 32 MiB of content, evicting least recently used entries. API rate limits pause new requests according to `Retry-After` and `X-RateLimit-Reset`. Exiting cancels network requests and joins background workers before destroying the UI.
+
+Tests additionally require Python 3. Integration tests use a local HTTP server without a token or requests to GitHub:
+
+```bash
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug -DGHATV_TESTS=ON
+cmake --build build -j2
+ctest --test-dir build --output-on-failure
+```

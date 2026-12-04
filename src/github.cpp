@@ -1,4 +1,7 @@
 #include "github.h"
+
+#include <algorithm>
+#include <set>
 #include "util.h"
 
 #include <curl/curl.h>
@@ -180,20 +183,23 @@ std::vector<Run> runs(const std::string &body, const std::string &repo)
     return out;
 }
 
-std::vector<PullRequest> pulls(const std::string &body, const std::string &repo)
+static std::vector<PullRequest> pullsJson(const json &j, const std::string &repo)
 {
     std::vector<PullRequest> out;
-    auto j = json::parse(body);
     if (j.is_array())
         for (auto &p : j)
             out.push_back(parsePull(p, repo));
     return out;
 }
 
-std::vector<Issue> issues(const std::string &body, const std::string &repo)
+std::vector<PullRequest> pulls(const std::string &body, const std::string &repo)
+{
+    return pullsJson(json::parse(body), repo);
+}
+
+static std::vector<Issue> issuesJson(const json &j, const std::string &repo)
 {
     std::vector<Issue> out;
-    auto j = json::parse(body);
     if (j.is_array())
         for (auto &i : j)
             if (!i.contains("pull_request"))  // список issues включает и PR
@@ -201,15 +207,24 @@ std::vector<Issue> issues(const std::string &body, const std::string &repo)
     return out;
 }
 
-std::vector<Issue> searchIssues(const std::string &body)
+std::vector<Issue> issues(const std::string &body, const std::string &repo)
+{
+    return issuesJson(json::parse(body), repo);
+}
+
+static std::vector<Issue> searchIssuesJson(const json &j)
 {
     std::vector<Issue> out;
-    auto j = json::parse(body);
     if (j.contains("items") && j["items"].is_array())
         for (auto &i : j["items"])
             if (!i.contains("pull_request"))
                 out.push_back(parseIssue(i, repoFromUrl(str(i, "repository_url"))));
     return out;
+}
+
+std::vector<Issue> searchIssues(const std::string &body)
+{
+    return searchIssuesJson(json::parse(body));
 }
 
 std::string repoFromUrl(const std::string &url)
@@ -267,7 +282,26 @@ GitHub::GitHub(std::string token, std::string apiBase) :
 HttpResponse GitHub::request(const std::string &method, const std::string &path, bool useEtag)
 {
     HttpResponse res;
+    if (stopping_)
+    {
+        res.error = "Request cancelled: application is shutting down";
+        return res;
+    }
+    {
+        std::lock_guard<std::mutex> lock(rateMutex_);
+        if (time(nullptr) < retryAt_)
+        {
+            res.error = "API rate limit: retry after " + std::to_string(retryAt_ - time(nullptr)) + " s";
+            return res;
+        }
+    }
     std::string url = path.rfind("http", 0) == 0 ? path : apiBase_ + path;
+    // Pagination URLs must stay on the configured API origin and base path.
+    if (url.rfind(apiBase_ + "/", 0) != 0)
+    {
+        res.error = "Refusing pagination URL outside the API base";
+        return res;
+    }
 
     CURL *h = threadHandle();
     if (!h)
@@ -277,15 +311,17 @@ HttpResponse GitHub::request(const std::string &method, const std::string &path,
     }
     curl_easy_reset(h);
 
-    std::string cachedEtag, cachedBody;
+    std::string cachedEtag, cachedBody, cachedLink;
     if (useEtag)
     {
         std::lock_guard<std::mutex> lock(cacheMutex_);
         auto it = etagCache_.find(url);
         if (it != etagCache_.end())
         {
-            cachedEtag = it->second.first;
-            cachedBody = it->second.second;
+            cachedEtag = it->second.etag;
+            cachedBody = it->second.body;
+            cachedLink = it->second.link;
+            it->second.used = ++cacheClock_;
         }
     }
 
@@ -304,6 +340,12 @@ HttpResponse GitHub::request(const std::string &method, const std::string &path,
     curl_easy_setopt(h, CURLOPT_FOLLOWLOCATION, 1L);
     curl_easy_setopt(h, CURLOPT_ACCEPT_ENCODING, "");
     curl_easy_setopt(h, CURLOPT_NOSIGNAL, 1L);
+    curl_easy_setopt(h, CURLOPT_NOPROGRESS, 0L);
+    curl_easy_setopt(h, CURLOPT_XFERINFOFUNCTION,
+        +[](void *data, curl_off_t, curl_off_t, curl_off_t, curl_off_t) -> int {
+            return static_cast<std::atomic<bool> *>(data)->load() ? 1 : 0;
+        });
+    curl_easy_setopt(h, CURLOPT_XFERINFODATA, &stopping_);
     curl_easy_setopt(h, CURLOPT_CONNECTTIMEOUT, 15L);
     curl_easy_setopt(h, CURLOPT_TIMEOUT, 120L);
     curl_easy_setopt(h, CURLOPT_ERRORBUFFER, errbuf);
@@ -345,11 +387,33 @@ HttpResponse GitHub::request(const std::string &method, const std::string &path,
         res.status = 200;
         res.body = cachedBody;
         res.fromCache = true;
+        if (!H.count("link"))
+            res.link = cachedLink;
     }
     else if (res.status == 200 && useEtag && H.count("etag"))
     {
         std::lock_guard<std::mutex> lock(cacheMutex_);
-        etagCache_[url] = {H["etag"], res.body};
+        auto old = etagCache_.find(url);
+        if (old != etagCache_.end())
+        {
+            cacheBytes_ -= old->first.size() + old->second.bytes();
+            etagCache_.erase(old);
+        }
+        CacheEntry entry{H["etag"], res.body, res.link, ++cacheClock_};
+        const size_t bytes = url.size() + entry.bytes();
+        constexpr size_t maxBytes = 32 * 1024 * 1024;
+        if (bytes <= maxBytes)
+        {
+            while (!etagCache_.empty() && (etagCache_.size() >= 512 || cacheBytes_ + bytes > maxBytes))
+            {
+                auto oldest = std::min_element(etagCache_.begin(), etagCache_.end(),
+                    [](const auto &a, const auto &b) { return a.second.used < b.second.used; });
+                cacheBytes_ -= oldest->first.size() + oldest->second.bytes();
+                etagCache_.erase(oldest);
+            }
+            cacheBytes_ += bytes;
+            etagCache_.emplace(url, std::move(entry));
+        }
     }
 
     if (res.status >= 400)
@@ -364,6 +428,24 @@ HttpResponse GitHub::request(const std::string &method, const std::string &path,
         }
         res.error = "HTTP " + std::to_string(res.status) + (msg.empty() ? "" : ": " + msg);
     }
+    {
+        std::lock_guard<std::mutex> lock(rateMutex_);
+        const bool exhausted = H.count("x-ratelimit-remaining") && H["x-ratelimit-remaining"] == "0";
+        const bool limited = res.status == 429 || (res.status == 403 &&
+            (exhausted || H.count("retry-after") || util::lower(res.error).find("rate limit") != std::string::npos));
+        if (limited || exhausted)
+        {
+            time_t retry = time(nullptr) + rateBackoff_;
+            if (H.count("retry-after"))
+                retry = time(nullptr) + std::max(1L, atol(H["retry-after"].c_str()));
+            if (exhausted && H.count("x-ratelimit-reset"))
+                retry = std::max(retry, (time_t) atoll(H["x-ratelimit-reset"].c_str()) + 1);
+            retryAt_ = std::max(retryAt_, retry);
+            rateBackoff_ = std::min(3600, rateBackoff_ * 2);
+        }
+        else if (res.status >= 200 && res.status < 300)
+            rateBackoff_ = 60;
+    }
     return res;
 }
 
@@ -374,7 +456,10 @@ void GitHub::invalidate(const std::string &repo)
     for (auto it = etagCache_.begin(); it != etagCache_.end();)
     {
         if (it->first.find(key) != std::string::npos)
+        {
+            cacheBytes_ -= it->first.size() + it->second.bytes();
             it = etagCache_.erase(it);
+        }
         else
             ++it;
     }
@@ -382,41 +467,27 @@ void GitHub::invalidate(const std::string &repo)
 
 bool GitHub::listRepos(const std::string &affiliation, std::vector<RepoInfo> &out, std::string &err)
 {
-    out.clear();
-    for (int page = 1; page < 100; ++page)
+    std::vector<json> bodies;
+    if (!pages("/user/repos?per_page=100&sort=pushed&affiliation=" + affiliation, bodies, err))
+        return false;
+
+    std::vector<RepoInfo> result;
+    try
     {
-        auto res = request("GET", "/user/repos?per_page=100&sort=pushed&affiliation=" + affiliation +
-                                      "&page=" + std::to_string(page));
-        if (!res.error.empty())
-        {
-            err = res.error;
-            return false;
-        }
-        json j;
-        try
-        {
-            j = json::parse(res.body);
-        }
-        catch (const std::exception &e)
-        {
-            err = e.what();
-            return false;
-        }
-        if (!j.is_array())
-            break;
-        for (auto &r : j)
-        {
-            RepoInfo info;
-            info.fullName = str(r, "full_name");
-            info.archived = r.value("archived", false);
-            info.fork = r.value("fork", false);
-            if (r.contains("owner") && r["owner"].is_object())
-                info.owner = str(r["owner"], "login");
-            out.push_back(info);
-        }
-        if (j.size() < 100)
-            break;
+        for (const auto &page : bodies)
+            for (const auto &r : page)
+            {
+                RepoInfo info;
+                info.fullName = str(r, "full_name");
+                info.archived = r.value("archived", false);
+                info.fork = r.value("fork", false);
+                if (r.contains("owner") && r["owner"].is_object())
+                    info.owner = str(r["owner"], "login");
+                result.push_back(std::move(info));
+            }
     }
+    catch (const std::exception &e) { err = e.what(); return false; }
+    out = std::move(result);
     return true;
 }
 
@@ -454,29 +525,20 @@ bool GitHub::listRuns(const std::string &repo, int perPage, std::vector<Run> &ou
 bool GitHub::listPulls(const std::string &repo, std::vector<PullRequest> &out, bool &changed, std::string &err)
 {
     changed = false;
-    auto res = request("GET", "/repos/" + repo + "/pulls?state=open&per_page=100", true);
-    if (res.status == 404)
-    {
-        changed = true;
-        out.clear();
-        return true;
-    }
-    if (!res.error.empty())
-    {
-        err = res.error;
+    std::vector<json> bodies;
+    if (!pages("/repos/" + repo + "/pulls?state=open&per_page=100", bodies, err, true))
         return false;
-    }
-    if (res.fromCache)
-        return true;
+    std::vector<PullRequest> result;
     try
     {
-        out = ghparse::pulls(res.body, repo);
+        for (auto &body : bodies)
+        {
+            auto page = ghparse::pullsJson(body, repo);
+            result.insert(result.end(), page.begin(), page.end());
+        }
     }
-    catch (const std::exception &e)
-    {
-        err = e.what();
-        return false;
-    }
+    catch (const std::exception &e) { err = e.what(); return false; }
+    out = std::move(result);
     changed = true;
     return true;
 }
@@ -504,30 +566,20 @@ bool GitHub::currentUser(std::string &login, std::string &err)
 bool GitHub::listIssues(const std::string &repo, std::vector<Issue> &out, bool &changed, std::string &err)
 {
     changed = false;
-    auto res = request("GET", "/repos/" + repo + "/issues?state=open&per_page=100", true);
-    // 410: issues в репозитории отключены
-    if (res.status == 404 || res.status == 410)
-    {
-        changed = true;
-        out.clear();
-        return true;
-    }
-    if (!res.error.empty())
-    {
-        err = res.error;
+    std::vector<json> bodies;
+    if (!pages("/repos/" + repo + "/issues?state=open&per_page=100", bodies, err, true))
         return false;
-    }
-    if (res.fromCache)
-        return true;
+    std::vector<Issue> result;
     try
     {
-        out = ghparse::issues(res.body, repo);
+        for (auto &body : bodies)
+        {
+            auto page = ghparse::issuesJson(body, repo);
+            result.insert(result.end(), page.begin(), page.end());
+        }
     }
-    catch (const std::exception &e)
-    {
-        err = e.what();
-        return false;
-    }
+    catch (const std::exception &e) { err = e.what(); return false; }
+    out = std::move(result);
     changed = true;
     return true;
 }
@@ -535,27 +587,75 @@ bool GitHub::listIssues(const std::string &repo, std::vector<Issue> &out, bool &
 bool GitHub::searchIssues(const std::string &q, std::vector<Issue> &out, bool &changed, std::string &err)
 {
     changed = false;
-    std::string enc;
-    for (char c : q)
-        enc += c == ' ' ? std::string("+") : std::string(1, c);
-    auto res = request("GET", "/search/issues?per_page=100&sort=updated&q=" + enc, true);
-    if (!res.error.empty())
-    {
-        err = res.error;
+    CURL *h = threadHandle();
+    if (!h) { err = "curl_easy_init failed"; return false; }
+    char *escaped = curl_easy_escape(h, q.c_str(), (int) q.size());
+    if (!escaped) { err = "Failed to encode search query"; return false; }
+    std::string path = "/search/issues?per_page=100&sort=updated&q=" + std::string(escaped);
+    curl_free(escaped);
+    std::vector<json> bodies;
+    if (!pages(path, bodies, err, false, true))
         return false;
-    }
-    if (res.fromCache)
-        return true;
+    std::vector<Issue> result;
     try
     {
-        out = ghparse::searchIssues(res.body);
+        for (auto &body : bodies)
+        {
+            auto page = ghparse::searchIssuesJson(body);
+            result.insert(result.end(), page.begin(), page.end());
+        }
     }
-    catch (const std::exception &e)
-    {
-        err = e.what();
-        return false;
-    }
+    catch (const std::exception &e) { err = e.what(); return false; }
+    out = std::move(result);
     changed = true;
+    return true;
+}
+
+bool GitHub::pages(const std::string &path, std::vector<json> &bodies,
+                   std::string &err, bool missingEmpty, bool search)
+{
+    std::string next = path;
+    std::set<std::string> visited;
+    while (!next.empty())
+    {
+        if (!visited.insert(next).second)
+        { err = "Repeated pagination URL"; return false; }
+        auto res = request("GET", next, true);
+        if (missingEmpty && bodies.empty() && (res.status == 404 || res.status == 410))
+            return true;
+        if (!res.error.empty()) { err = res.error; return false; }
+        try
+        {
+            auto j = json::parse(res.body);
+            if (search)
+            {
+                if (!j.is_object() || !j.contains("items") || !j["items"].is_array())
+                    throw std::runtime_error("Invalid issue search response");
+                if (j.value("incomplete_results", false) || j.value("total_count", 0) > 1000)
+                    throw std::runtime_error("Issue search is incomplete (timeout or GitHub's 1000-result limit)");
+            }
+            else if (!j.is_array())
+                throw std::runtime_error("Invalid paginated list response");
+            bodies.push_back(std::move(j));
+        }
+        catch (const std::exception &e) { err = e.what(); return false; }
+        next.clear();
+        // Link URLs are enclosed in angle brackets; commas inside URLs are preserved.
+        size_t pos = 0;
+        while ((pos = res.link.find('<', pos)) != std::string::npos)
+        {
+            auto end = res.link.find('>', pos);
+            if (end == std::string::npos) break;
+            auto following = res.link.find('<', end + 1);
+            auto params = res.link.substr(end + 1, following == std::string::npos ? following : following - end - 1);
+            if (params.find("rel=\"next\"") != std::string::npos)
+            {
+                next = res.link.substr(pos + 1, end - pos - 1);
+                break;
+            }
+            pos = end + 1;
+        }
+    }
     return true;
 }
 

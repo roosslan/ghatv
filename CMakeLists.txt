@@ -54,7 +54,14 @@ if(GHATV_TESTS)
         tests/test_parse.cpp
         tests/test_log.cpp
         tests/test_ci.cpp
+        tests/test_background.cpp
     )
     target_link_libraries(ghatv_tests PRIVATE ghatv_core)
     add_test(NAME ghatv_tests COMMAND ghatv_tests)
+    find_package(Python3 COMPONENTS Interpreter REQUIRED)
+    add_executable(ghatv_api_probe tests/api_probe.cpp)
+    target_link_libraries(ghatv_api_probe PRIVATE ghatv_core)
+    add_test(NAME ghatv_api_integration
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_api.py $<TARGET_FILE:ghatv_api_probe>)
+    set_tests_properties(ghatv_api_integration PROPERTIES TIMEOUT 60)
 endif()

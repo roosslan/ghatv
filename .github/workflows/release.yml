@@ -18,7 +18,7 @@ jobs:
         run: |
           apt-get update
           apt-get install -y --no-install-recommends \
-            build-essential cmake git ca-certificates \
+            build-essential cmake git ca-certificates python3 \
             libcurl4-openssl-dev nlohmann-json3-dev libncurses-dev
 
       - uses: actions/checkout@v7

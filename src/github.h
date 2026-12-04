@@ -2,6 +2,8 @@
 
 #include "model.h"
 
+#include <nlohmann/json_fwd.hpp>
+
 #include <atomic>
 #include <map>
 #include <mutex>
@@ -78,6 +80,8 @@ public:
 
     // Сбросить кеш ETag для репозитория, чтобы следующий опрос получил свежие данные
     void invalidate(const std::string &repo);
+    // Cancel active requests and reject new ones during application shutdown.
+    void shutdown() { stopping_ = true; }
 
     int rateRemaining() const { return rateRemaining_.load(); }
     int rateLimit() const { return rateLimit_.load(); }
@@ -85,13 +89,27 @@ public:
 
 private:
     HttpResponse request(const std::string &method, const std::string &path, bool useEtag = false);
+    bool pages(const std::string &path, std::vector<nlohmann::json> &bodies,
+               std::string &err, bool missingEmpty = false, bool search = false);
     bool simpleAction(const std::string &method, const std::string &path, std::string &err);
 
     std::string token_;
     std::string apiBase_;
 
     std::mutex cacheMutex_;
-    std::map<std::string, std::pair<std::string, std::string>> etagCache_;  // url -> (etag, body)
+    struct CacheEntry
+    {
+        std::string etag, body, link;
+        uint64_t used = 0;
+        size_t bytes() const { return etag.size() + body.size() + link.size(); }
+    };
+    std::map<std::string, CacheEntry> etagCache_;
+    size_t cacheBytes_ = 0;
+    uint64_t cacheClock_ = 0;
+    std::atomic<bool> stopping_{false};
+    std::mutex rateMutex_;
+    time_t retryAt_ = 0;
+    int rateBackoff_ = 60;
 
     std::atomic<int> rateRemaining_{-1};
     std::atomic<int> rateLimit_{-1};
